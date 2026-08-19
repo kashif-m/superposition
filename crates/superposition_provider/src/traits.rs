@@ -65,7 +65,18 @@ pub trait AllFeatureProvider: Send + Sync {
         type_name: &str,
         extractor: impl Fn(Value) -> Option<T> + Send + Sync,
     ) -> EvaluationResult<ResolutionDetails<T>> {
-        match self.resolve_all_features(evaluation_context).await {
+        // Resolve only the requested key. Without a filter this evaluates every
+        // context in the workspace and merges every override, then discards all
+        // but one value -- cost scales with the size of the workspace rather than
+        // with what was asked for.
+        match self
+            .resolve_all_features_with_filter(
+                evaluation_context,
+                Some(vec![flag_key.to_string()]),
+                None,
+            )
+            .await
+        {
             Ok(mut config) => {
                 match config.remove(flag_key) {
                     Some(value) => extractor(value)
