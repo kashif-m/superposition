@@ -13,7 +13,7 @@ pub mod format;
 pub mod helpers;
 pub mod validations;
 // Re-export main config functions
-pub use config::{eval, eval_config, merge, MergeStrategy};
+pub use config::{eval, eval_config, eval_single_key, merge, KeyIndex, MergeStrategy};
 
 // Re-export experiment functions
 pub use experiment::{

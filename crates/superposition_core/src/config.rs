@@ -232,3 +232,112 @@ fn apply_overrides_on_default_config(
     });
     default_config
 }
+
+/// Reverse index over a workspace: config key -> positions of the contexts
+/// whose override set contains that key.
+///
+/// Resolution merges overrides per key, so a context that does not override
+/// `K` cannot influence `K`'s resolved value no matter whether its condition
+/// matches. For a single-key read it is therefore exact to evaluate only the
+/// contexts this index lists for that key.
+///
+/// The index is valid for precisely the `(contexts, overrides)` it was built
+/// from. Positions are stored in context order, which is the merge order
+/// (`get_overrides` applies later contexts over earlier ones), so pruning
+/// preserves winner selection. Rebuild it whenever the workspace is swapped,
+/// and swap the two together.
+#[derive(Debug, Default)]
+pub struct KeyIndex {
+    by_key: HashMap<String, Vec<usize>>,
+}
+
+impl KeyIndex {
+    /// One pass over the contexts; no condition is evaluated. Contexts whose
+    /// override id is absent from `overrides` contribute nothing, mirroring
+    /// the lookup-miss `continue` in `get_overrides`.
+    pub fn build(contexts: &[Context], overrides: &HashMap<String, Overrides>) -> Self {
+        let mut by_key: HashMap<String, Vec<usize>> = HashMap::new();
+        for (position, context) in contexts.iter().enumerate() {
+            let Some(override_set) = overrides.get(context.override_with_keys.get_key())
+            else {
+                continue;
+            };
+            for key in override_set.keys() {
+                by_key.entry(key.clone()).or_default().push(position);
+            }
+        }
+        Self { by_key }
+    }
+
+    /// Context positions that can affect `key`, in merge order. Empty for a
+    /// key no context overrides — evaluating nothing and falling through to
+    /// the default is exactly what the full scan concludes for such keys.
+    pub fn contexts_for(&self, key: &str) -> &[usize] {
+        self.by_key.get(key).map(Vec::as_slice).unwrap_or(&[])
+    }
+
+    pub fn keys(&self) -> impl Iterator<Item = &String> {
+        self.by_key.keys()
+    }
+
+    pub fn len(&self) -> usize {
+        self.by_key.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.by_key.is_empty()
+    }
+}
+
+/// Resolves one key using a prebuilt [`KeyIndex`], evaluating only the
+/// contexts that mention it instead of the whole workspace.
+///
+/// Semantics mirror [`eval`] exactly, stage by stage: the same cohort
+/// rewrite of `query_data`, the same `get_overrides` (over the pruned
+/// context list, in original order), and a single-key replay of
+/// `apply_overrides_on_default_config` — including its quirk that an
+/// override for a key absent from `default_configs` is dropped, which here
+/// surfaces as `None`.
+///
+/// `index` must have been built from this same `(contexts, overrides)` pair.
+#[allow(clippy::too_many_arguments)]
+pub fn eval_single_key(
+    default_configs: &ExtendedMap,
+    contexts: &[Context],
+    overrides: &HashMap<String, Overrides>,
+    dimensions: &HashMap<String, DimensionInfo>,
+    index: &KeyIndex,
+    key: &str,
+    query_data: Map<String, Value>,
+    merge_strategy: MergeStrategy,
+) -> Option<Value> {
+    let modified_query_data = evaluate_local_cohorts(dimensions, query_data);
+
+    let pruned: Vec<&Context> = index
+        .contexts_for(key)
+        .iter()
+        .map(|&position| &contexts[position])
+        .collect();
+
+    let mut overrides_map = get_overrides(
+        &modified_query_data,
+        pruned,
+        Cow::Borrowed(overrides),
+        &merge_strategy,
+    );
+
+    match (default_configs.inner().get(key), overrides_map.remove(key)) {
+        (Some(default_value), Some(override_value)) => match merge_strategy {
+            MergeStrategy::REPLACE => Some(override_value),
+            MergeStrategy::MERGE => {
+                let mut doc = default_value.clone();
+                merge(&mut doc, override_value);
+                Some(doc)
+            }
+        },
+        (Some(default_value), None) => Some(default_value.clone()),
+        // Full evaluation drops override keys that have no default (see
+        // apply_overrides_on_default_config), so absence is the exact answer.
+        (None, _) => None,
+    }
+}
