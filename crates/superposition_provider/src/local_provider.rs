@@ -11,7 +11,8 @@ use open_feature::{EvaluationContext, EvaluationResult, StructValue};
 use serde_json::{Map, Value};
 use superposition_core::experiment::{filter_experiments_by_context, FfiExperimentGroup};
 use superposition_core::{
-    eval, get_applicable_variants, get_satisfied_experiments, MergeStrategy,
+    eval, eval_single_key, get_applicable_variants, get_satisfied_experiments, KeyIndex,
+    MergeStrategy,
 };
 use superposition_types::experimental::Experimental;
 use superposition_types::{ConfigFilter, DimensionInfo, PrefixList};
@@ -25,11 +26,28 @@ use crate::data_source::{
 use crate::traits::{AllFeatureProvider, FeatureExperimentMeta};
 use crate::{conversions, types::*};
 
+/// Cached workspace plus the key -> contexts reverse index built from it.
+///
+/// Constructed only via `From<ConfigData>`, so the pair can never be swapped
+/// independently: a new workspace always arrives under the same lock write
+/// with its own freshly built index.
+struct IndexedConfigData {
+    data: ConfigData,
+    key_index: KeyIndex,
+}
+
+impl From<ConfigData> for IndexedConfigData {
+    fn from(data: ConfigData) -> Self {
+        let key_index = KeyIndex::build(&data.data.contexts, &data.data.overrides);
+        Self { data, key_index }
+    }
+}
+
 pub struct LocalResolutionProviderInner {
     primary: Arc<dyn SuperpositionDataSource>,
     fallback: Option<Arc<dyn SuperpositionDataSource>>,
     refresh_strategy: RefreshStrategy,
-    cached_config: RwLock<Option<ConfigData>>,
+    cached_config: RwLock<Option<IndexedConfigData>>,
     cached_experiments: RwLock<Option<ExperimentData>>,
     config_checked_at: RwLock<Option<DateTime<Utc>>>,
     experiments_checked_at: RwLock<Option<DateTime<Utc>>>,
@@ -115,7 +133,7 @@ impl LocalResolutionProvider {
 
         {
             let mut cached = self.cached_config.write().await;
-            *cached = config_data.into_data();
+            *cached = config_data.into_data().map(IndexedConfigData::from);
         }
         *self.config_checked_at.write().await = Some(Utc::now());
 
@@ -353,14 +371,14 @@ impl LocalResolutionProvider {
                 .read()
                 .await
                 .as_ref()
-                .map(|data| data.fetched_at)
+                .map(|cached| cached.data.fetched_at)
         };
 
         let config_resp = async {
             match self.primary.fetch_config(last_fetched_at).await {
                 Ok(FetchResponse::Data(data)) => {
                     let mut cached = self.cached_config.write().await;
-                    *cached = Some(data);
+                    *cached = Some(IndexedConfigData::from(data));
                     *self.config_checked_at.write().await = Some(Utc::now());
                     log::debug!("LocalResolutionProvider: config refreshed from primary");
                     Ok(())
@@ -511,7 +529,7 @@ impl LocalResolutionProvider {
     async fn get_dimensions_info(&self) -> HashMap<String, DimensionInfo> {
         let cached = self.cached_config.read().await;
         match cached.as_ref() {
-            Some(data) => data.data.dimensions.clone(),
+            Some(cached) => cached.data.data.dimensions.clone(),
             None => HashMap::new(),
         }
     }
@@ -561,15 +579,69 @@ impl LocalResolutionProvider {
         // Evaluate config using cached data
         let cached = self.cached_config.read().await;
         match cached.as_ref() {
-            Some(config_data) => Ok(eval(
-                config_data.data.default_configs.clone(),
-                &config_data.data.contexts,
-                &config_data.data.overrides,
-                &config_data.data.dimensions,
+            Some(cached) => Ok(eval(
+                cached.data.data.default_configs.clone(),
+                &cached.data.data.contexts,
+                &cached.data.data.overrides,
+                &cached.data.data.dimensions,
                 query_data,
                 MergeStrategy::MERGE,
                 prefix_filter,
                 exclude_prefix_filter,
+            )),
+            None => Err(SuperpositionError::ProviderError(
+                "Provider not initialized: no cached config available".into(),
+            )),
+        }
+    }
+
+    /// Single-key twin of [`Self::eval_with_context`]: identical stages — the
+    /// same freshness check, the same context merge, and variantIds injected
+    /// from the same unfiltered experiment set — but the final evaluation
+    /// walks only the contexts the key index lists for `flag_key` instead of
+    /// the whole workspace. `Ok(None)` mirrors the full path's behavior for a
+    /// key that resolves to nothing (no default, no override).
+    async fn eval_single_with_context(
+        &self,
+        context: EvaluationContext,
+        flag_key: &str,
+    ) -> Result<Option<Value>> {
+        self.ensure_fresh_data().await?;
+
+        let (mut query_data, targeting_key) = self.get_merged_context(context).await;
+        let dimensions_info = self.get_dimensions_info().await;
+
+        {
+            let cached_exp = self.cached_experiments.read().await;
+            if let Some(exp_data) = cached_exp.as_ref() {
+                let variant_ids = get_applicable_variants(
+                    &dimensions_info,
+                    exp_data.data.experiments.clone(),
+                    &exp_data.data.experiment_groups,
+                    query_data.clone(),
+                    &targeting_key.unwrap_or_default(),
+                    None,
+                    None,
+                );
+
+                query_data.insert(
+                    "variantIds".to_string(),
+                    Value::Array(variant_ids.into_iter().map(Value::String).collect()),
+                );
+            }
+        }
+
+        let cached = self.cached_config.read().await;
+        match cached.as_ref() {
+            Some(cached) => Ok(eval_single_key(
+                &cached.data.data.default_configs,
+                &cached.data.data.contexts,
+                &cached.data.data.overrides,
+                &cached.data.data.dimensions,
+                &cached.key_index,
+                flag_key,
+                query_data,
+                MergeStrategy::MERGE,
             )),
             None => Err(SuperpositionError::ProviderError(
                 "Provider not initialized: no cached config available".into(),
@@ -588,6 +660,14 @@ impl AllFeatureProvider for LocalResolutionProvider {
     ) -> Result<Map<String, Value>> {
         self.eval_with_context(context, prefix_filter, exclude_prefix_filter)
             .await
+    }
+
+    async fn resolve_single_feature(
+        &self,
+        context: EvaluationContext,
+        flag_key: &str,
+    ) -> Result<Option<Value>> {
+        self.eval_single_with_context(context, flag_key).await
     }
 }
 
@@ -714,7 +794,7 @@ impl SuperpositionDataSource for LocalResolutionProvider {
         let mut config_data = {
             let cached = self.cached_config.read().await;
             match cached.as_ref() {
-                Some(data) => data.clone(),
+                Some(cached) => cached.data.clone(),
                 None => {
                     return Err(SuperpositionError::DataSourceError(
                         "No cached config available".into(),

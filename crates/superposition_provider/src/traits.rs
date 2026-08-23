@@ -46,6 +46,22 @@ pub trait AllFeatureProvider: Send + Sync {
         exclude_prefix_filter: Option<Vec<String>>,
     ) -> Result<Map<String, Value>>;
 
+    /// Resolve one flag's raw value.
+    ///
+    /// The default implementation resolves the whole workspace and keeps one
+    /// entry — correct for any provider, at bulk cost. Providers that can do
+    /// better override it: the local provider routes this through its
+    /// key -> contexts reverse index and evaluates only the contexts that can
+    /// affect `flag_key`.
+    async fn resolve_single_feature(
+        &self,
+        evaluation_context: EvaluationContext,
+        flag_key: &str,
+    ) -> Result<Option<Value>> {
+        let mut config = self.resolve_all_features(evaluation_context).await?;
+        Ok(config.remove(flag_key))
+    }
+
     /// Resolve a flag and extract it as `T`.
     ///
     /// Error reasons need no handling here: the failure paths return `EvaluationError`, which has
@@ -65,23 +81,22 @@ pub trait AllFeatureProvider: Send + Sync {
         type_name: &str,
         extractor: impl Fn(Value) -> Option<T> + Send + Sync,
     ) -> EvaluationResult<ResolutionDetails<T>> {
-        match self.resolve_all_features(evaluation_context).await {
-            Ok(mut config) => {
-                match config.remove(flag_key) {
-                    Some(value) => extractor(value)
-                        .map(ResolutionDetails::new)
-                        .ok_or_else(|| EvaluationError {
-                            code: EvaluationErrorCode::TypeMismatch,
-                            message: Some(format!(
-                                "Flag '{flag_key}' is not a {type_name}",
-                            )),
-                        }),
-                    None => Err(EvaluationError {
-                        code: EvaluationErrorCode::FlagNotFound,
-                        message: Some(format!("Flag '{}' not found", flag_key)),
-                    }),
-                }
-            }
+        match self
+            .resolve_single_feature(evaluation_context, flag_key)
+            .await
+        {
+            Ok(Some(value)) => extractor(value)
+                .map(ResolutionDetails::new)
+                .ok_or_else(|| EvaluationError {
+                    code: EvaluationErrorCode::TypeMismatch,
+                    message: Some(format!(
+                        "Flag '{flag_key}' is not a {type_name}",
+                    )),
+                }),
+            Ok(None) => Err(EvaluationError {
+                code: EvaluationErrorCode::FlagNotFound,
+                message: Some(format!("Flag '{}' not found", flag_key)),
+            }),
             Err(e) => {
                 log::error!("Error evaluating {} flag {}: {}", type_name, flag_key, e);
                 Err(EvaluationError {
